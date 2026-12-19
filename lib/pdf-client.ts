@@ -21,12 +21,30 @@ function extractionUrl(fileName: string): string {
   return `${base}/api/study/extract-pdf?${query}`;
 }
 
+/** Render's free tier sleeps when idle; ping /api/health until the server answers (up to ~70s). */
+async function wakeServer(): Promise<void> {
+  const base = getApiBaseUrl().replace(/\/$/, "");
+  if (!base) return;
+  for (let attempt = 0; attempt < 14; attempt += 1) {
+    try {
+      const response = await fetch(`${base}/api/health`, { headers: { Accept: "application/json" } });
+      if (response.ok && (response.headers.get("content-type") ?? "").includes("application/json")) return;
+    } catch {
+      // network error or server still starting: retry
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+  }
+}
+
 function parseExtractionResponse(status: number, body: string): PdfExtractionResult {
   let payload: unknown;
   try {
     payload = JSON.parse(body);
   } catch {
-    throw new Error("وصل رد غير صالح من خدمة معالجة الكتاب.");
+    if (status === 502 || status === 503 || status === 504) {
+      throw new Error(`الخادم غير متاح مؤقتًا (رمز ${status}): قد يكون يستيقظ من السكون أو أن ذاكرته لم تكفِ لهذا الكتاب. أعد المحاولة بعد دقيقة.`);
+    }
+    throw new Error(`وصل رد غير صالح من خدمة معالجة الكتاب (رمز ${status}).`);
   }
   if (status < 200 || status >= 300) {
     const error = payload && typeof payload === "object" && "error" in payload && typeof payload.error === "string" ? payload.error : "تعذر استخراج نص الدروس من الكتاب.";
@@ -48,6 +66,7 @@ export async function extractPdfFromUri(uri: string, fileName: string, size?: nu
     if (!info.exists) throw new Error("تعذر العثور على ملف PDF المحفوظ على الجهاز.");
     if (info.size && info.size > MAX_PDF_BYTES) throw new Error(PDF_SIZE_LIMIT_MESSAGE);
     let response: FileSystem.FileSystemUploadResult;
+    await wakeServer();
     try {
       response = await FileSystem.uploadAsync(url, uri, {
         httpMethod: "POST",
@@ -65,6 +84,7 @@ export async function extractPdfFromUri(uri: string, fileName: string, size?: nu
   const blob = await localResponse.blob();
   if (!blob.size) throw new Error("ملف PDF فارغ.");
   if (blob.size > MAX_PDF_BYTES) throw new Error(PDF_SIZE_LIMIT_MESSAGE);
+  await wakeServer();
   const response = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/pdf", Accept: "application/json" },
