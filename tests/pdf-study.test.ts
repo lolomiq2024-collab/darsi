@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { segmentPdfLessons, segmentPdfLessonsWithStatus } from "../lib/pdf-lessons";
-import { MAX_PDF_BYTES, orderPdfTextRow, validatePdfBytes, validatePdfExtractionInput } from "../server/pdf-study";
+import { MAX_PDF_BYTES, buildPdfTextLines, orderPdfTextRow, validatePdfBytes, validatePdfExtractionInput } from "../server/pdf-study";
 import { parseGeneratedQuiz, validateGroundedLessonRequest } from "../server/study";
 
 const pdfBase64 = Buffer.from("%PDF-1.7\nlocal fixture", "ascii").toString("base64");
@@ -39,6 +39,22 @@ describe("segmentPdfLessons", () => {
   it("orders Arabic text items from right to left and Latin rows from left to right", () => {
     expect(orderPdfTextRow([{ x: 500, text: "هذه", direction: "rtl" }, { x: 450, text: "جملة", direction: "rtl" }, { x: 390, text: "عربية", direction: "rtl" }])).toBe("هذه جملة عربية");
     expect(orderPdfTextRow([{ x: 10, text: "source", direction: "ltr" }, { x: 70, text: "text", direction: "ltr" }])).toBe("source text");
+  });
+
+  it("joins per-glyph Arabic items into words and drops stand-alone diacritics", () => {
+    // Right-to-left glyph items: "درس" (3 glyphs, touching) then a word gap, then "ما" (2 glyphs).
+    const glyph = (x: number, text: string, y = 700) => ({ x, y, width: 8, height: 12, text, direction: "rtl" as const });
+    const lines = buildPdfTextLines([
+      glyph(200, "د"), glyph(192, "ر"), glyph(184, "س"),
+      glyph(150, "م"), glyph(142, "ا"),
+      { x: 196, y: 712, width: 4, height: 6, text: "\u064E", direction: "rtl" },
+    ]);
+    expect(lines).toEqual(["درس ما"]);
+  });
+
+  it("keeps separate lines apart and tolerates small baseline differences", () => {
+    const word = (x: number, y: number, text: string) => ({ x, y, width: 30, height: 12, text, direction: "rtl" as const });
+    expect(buildPdfTextLines([word(300, 700, "الأول"), word(250, 701, "سطر"), word(300, 680, "الثاني")])).toEqual(["الأول سطر", "الثاني"]);
   });
 
   it("returns no lessons for empty or invalid pages", () => {

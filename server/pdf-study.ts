@@ -43,6 +43,54 @@ export function orderPdfTextRow(items: Array<{ x: number; text: string; directio
     .trim();
 }
 
+export type PdfTextItem = { x: number; y: number; width: number; height: number; text: string; direction: "ltr" | "rtl" };
+
+const MARK_ONLY = /^[\u0640\u064B-\u065F\u0670\u06D6-\u06ED]+$/u;
+const ARABIC_LETTER = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/u;
+
+/**
+ * Rebuild text lines from positioned pdf.js items. Textbooks often emit one item per glyph and put
+ * diacritics (tashkeel) in separate items, so: cluster rows with a font-size tolerance, drop
+ * stand-alone diacritic items, and insert a space only where the geometric gap is word-sized.
+ */
+export function buildPdfTextLines(items: PdfTextItem[]): string[] {
+  const rows: Array<{ y: number; tolerance: number; items: PdfTextItem[] }> = [];
+  for (const item of [...items].sort((a, b) => b.y - a.y)) {
+    const size = item.height > 0 ? item.height : 10;
+    const row = rows.find((candidate) => Math.abs(candidate.y - item.y) <= Math.max(2, Math.min(candidate.tolerance, size) * 0.5));
+    if (row) row.items.push(item);
+    else rows.push({ y: item.y, tolerance: size, items: [item] });
+  }
+
+  const lines: string[] = [];
+  for (const row of rows) {
+    const rightToLeft = row.items.some((item) => item.direction === "rtl" || ARABIC_LETTER.test(item.text));
+    const ordered = [...row.items].sort((a, b) => rightToLeft ? (b.x + b.width) - (a.x + a.width) : a.x - b.x);
+    let line = "";
+    let previous: PdfTextItem | null = null;
+    let pendingSpace = false;
+    for (const item of ordered) {
+      const text = item.text.normalize("NFKC");
+      if (!text.trim()) {
+        pendingSpace = true;
+        continue;
+      }
+      if (MARK_ONLY.test(text.trim())) continue;
+      if (previous) {
+        const size = Math.max(previous.height, item.height, 1);
+        const gap = rightToLeft ? previous.x - (item.x + item.width) : item.x - (previous.x + previous.width);
+        if (pendingSpace || gap > size * 0.15) line += " ";
+      }
+      line += text.trim();
+      previous = item;
+      pendingSpace = false;
+    }
+    line = line.replace(/\s+/g, " ").trim();
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
 /** Extract plain text in memory only. The caller must not persist the supplied PDF bytes. */
 export async function extractPdfLessons(pdfBytes: Uint8Array, fileName: string) {
   return extractFromSource({ data: new Uint8Array(pdfBytes) }, fileName);
@@ -69,18 +117,15 @@ async function extractFromSource(source: Record<string, unknown>, fileName: stri
       const page = await document.getPage(pageNumber);
       const content = await page.getTextContent();
       const items = content.items.filter((item): item is typeof item & { str: string; transform: number[] } => "str" in item && typeof item.str === "string" && "transform" in item && Array.isArray(item.transform));
-      const rows = new Map<number, Array<{ x: number; text: string; direction: "ltr" | "rtl" }>>();
-      for (const item of items) {
-        const y = Math.round(item.transform[5] / 3) * 3;
-        const row = rows.get(y) ?? [];
-        row.push({ x: item.transform[4], text: item.str, direction: "dir" in item && item.dir === "rtl" ? "rtl" : "ltr" });
-        rows.set(y, row);
-      }
-      const text = [...rows.entries()]
-        .sort(([y1], [y2]) => y2 - y1)
-        .map(([, row]) => orderPdfTextRow(row))
-        .filter(Boolean)
-        .join("\n");
+      const positioned: PdfTextItem[] = items.map((item) => ({
+        x: item.transform[4],
+        y: item.transform[5],
+        width: "width" in item && typeof item.width === "number" ? item.width : 0,
+        height: "height" in item && typeof item.height === "number" ? item.height : Math.abs(item.transform[3]) || 10,
+        text: item.str,
+        direction: "dir" in item && item.dir === "rtl" ? "rtl" : "ltr",
+      }));
+      const text = buildPdfTextLines(positioned).join("\n");
       pages.push({ page: pageNumber, text });
       page.cleanup();
       // Keep the event loop responsive (health checks, job polling) on slow CPUs.
