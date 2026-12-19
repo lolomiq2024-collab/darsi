@@ -7,6 +7,7 @@ import { palette } from "@/lib/design";
 import { getSavedBooks, updateSavedBook, type SavedBook } from "@/lib/local-books";
 import { lessons, studySubjects } from "@/lib/study-data";
 import { extractPdfFromUri } from "@/lib/pdf-client";
+import { storeLessonTexts } from "@/lib/book-text";
 
 const filters = ["الكل", "الرياضيات", "العلوم", "لغتي"];
 
@@ -32,7 +33,8 @@ export default function BooksScreen() {
     setRetryingBookId(book.id);
     try {
       const extracted = await extractPdfFromUri(book.uri, book.fileName, book.size);
-      const updated: SavedBook = { ...book, lessons: extracted.lessons, lessonsTruncated: extracted.lessonsTruncated, pageCount: extracted.pageCount, extractionStatus: extracted.status, extractionMessage: extracted.message };
+      const lightLessons = await storeLessonTexts(book.id, extracted.lessons);
+      const updated: SavedBook = { ...book, lessons: lightLessons, structure: extracted.structure, lessonsTruncated: extracted.lessonsTruncated, pageCount: extracted.pageCount, extractionStatus: extracted.status, extractionMessage: extracted.message };
       await updateSavedBook(updated);
       setSavedBooks((current) => current.map((item) => item.id === book.id ? updated : item));
     } catch (cause) {
@@ -61,6 +63,7 @@ export default function BooksScreen() {
     chapters: [],
     pageCount: undefined,
     lessonsTruncated: undefined,
+    structure: undefined,
     extractionStatus: undefined,
     extractionMessage: undefined,
     savedBook: undefined,
@@ -84,6 +87,7 @@ export default function BooksScreen() {
     chapters: book.chapters ?? [],
     pageCount: book.pageCount,
     lessonsTruncated: book.lessonsTruncated,
+    structure: book.structure,
     extractionStatus: book.extractionStatus,
     extractionMessage: book.extractionMessage,
     savedBook: book,
@@ -133,10 +137,14 @@ export default function BooksScreen() {
                     {book.savedBook ? <Pressable disabled={retryingBookId === book.savedBook.id} onPress={() => retryBookExtraction(book.savedBook!)} style={styles.retryButton}><Ionicons name={retryingBookId === book.savedBook.id ? "time-outline" : "refresh-outline"} size={14} color={palette.greenDeep} /><Text style={styles.retryLabel}>{retryingBookId === book.savedBook.id ? "جارٍ إعادة معالجة الكتاب…" : "أعد استخراج الدروس"}</Text></Pressable> : null}
                     {book.lessons?.length ? (
                       <View style={styles.chapterList}>
+                        {book.structure === "toc" ? <Text style={styles.structureNote}>الدروس مأخوذة من فهرس الكتاب</Text> : book.structure === "pages" ? <Text style={styles.structureWarn}>تعذّرت قراءة فهرس الكتاب فعُرضت الصفحات. تأكد أن خدمة الذكاء الاصطناعي تعمل ثم اضغط «أعد استخراج الدروس».</Text> : null}
                         {book.lessons.map((lesson, index) => (
-                          <Pressable key={`${book.id}-${index}`} onPress={() => router.push({ pathname: "/lesson/[id]", params: { id: `pdf-${book.id}-${index}`, bookId: book.id, lessonIndex: String(index) } })} style={styles.chapterButton}>
+                          <View key={`${book.id}-${index}`} style={styles.lessonGroup}>
+                          {lesson.unit && lesson.unit !== book.lessons[index - 1]?.unit ? <Text style={styles.unitLabel}>{lesson.unit}</Text> : null}
+                          <Pressable onPress={() => router.push({ pathname: "/lesson/[id]", params: { id: `pdf-${book.id}-${index}`, bookId: book.id, lessonIndex: String(index) } })} style={styles.chapterButton}>
                             <View style={styles.lessonButtonCopy}><Text style={styles.chapterLabel}>{lesson.title}</Text><Text style={styles.pageRange}>صفحة {lesson.startPage}{lesson.endPage > lesson.startPage ? `–${lesson.endPage}` : ""}</Text></View><Ionicons name="chevron-back" size={15} color={palette.greenDeep} />
                           </Pressable>
+                          </View>
                         ))}
                       </View>
                     ) : book.sourceType !== "nccd" && book.chapters?.length ? (
@@ -204,6 +212,10 @@ const styles = StyleSheet.create({
   chapterButton: { flexDirection: "row-reverse", justifyContent: "space-between", alignItems: "center", borderRadius: 10, paddingHorizontal: 9, paddingVertical: 8, backgroundColor: palette.mintSoft },
   lessonButtonCopy: { flex: 1, gap: 3, alignItems: "flex-start" },
   chapterLabel: { color: palette.greenDeep, fontSize: 11, fontWeight: "700", textAlign: "right", writingDirection: "rtl", flex: 1 },
+  lessonGroup: { gap: 6 },
+  unitLabel: { color: palette.ink, fontSize: 12, fontWeight: "800", textAlign: "right", writingDirection: "rtl", marginTop: 6 },
+  structureNote: { color: palette.muted, fontSize: 10, textAlign: "right", writingDirection: "rtl" },
+  structureWarn: { color: "#9B6A2B", fontSize: 10, lineHeight: 16, textAlign: "right", writingDirection: "rtl" },
   pageRange: { color: palette.muted, fontSize: 9, textAlign: "right", writingDirection: "rtl" },
   storageError: { color: palette.red, fontSize: 12, textAlign: "right", writingDirection: "rtl", lineHeight: 19 },
   importedMessage: { flexDirection: "row-reverse", alignItems: "center", gap: 5, marginTop: 4 },

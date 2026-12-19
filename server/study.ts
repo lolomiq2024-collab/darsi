@@ -147,7 +147,7 @@ export function registerStudyRoutes(app: Express) {
     const now = Date.now();
     const key = clientKey(req);
     const recent = (aiRequests.get(key) ?? []).filter((time) => now - time < 5 * 60_000);
-    if (recent.length >= 3) {
+    if (recent.length >= 10) {
       res.status(429).json({ error: "وصلت إلى حد طلبات الشرح في الوقت الحالي. حاول مجددًا بعد قليل." });
       return;
     }
@@ -196,7 +196,7 @@ export function registerStudyRoutes(app: Express) {
     const now = Date.now();
     const key = clientKey(req);
     const recent = (aiRequests.get(key) ?? []).filter((time) => now - time < 5 * 60_000);
-    if (recent.length >= 3) {
+    if (recent.length >= 10) {
       res.status(429).json({ error: "وصلت إلى حد طلبات الذكاء الاصطناعي في الوقت الحالي. حاول مجددًا بعد قليل." });
       return;
     }

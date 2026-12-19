@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { PageHeading, StudyScreen } from "@/components/study-ui";
 import { YoutubePanel } from "@/components/youtube-panel";
 import { palette } from "@/lib/design";
+import { getLessonText } from "@/lib/book-text";
 import { addQuizAttempt, getSavedBooks, type BookLesson, type SavedBook } from "@/lib/local-books";
 import { isQuizComplete, scoreQuiz } from "@/lib/quiz";
 import { getLesson, type QuizQuestion } from "@/lib/study-data";
@@ -30,6 +32,11 @@ export default function LessonScreen() {
   const [quizLoading, setQuizLoading] = useState(false);
   const [quizError, setQuizError] = useState("");
   const quizRequestLock = useRef(false);
+  const [lessonText, setLessonText] = useState<string | null>(null);
+  const [lessonTextLoaded, setLessonTextLoaded] = useState(false);
+  const autoExplainTried = useRef(false);
+  const [cacheChecked, setCacheChecked] = useState(false);
+  const explainCacheKey = `darsi.explain.${lessonId ?? ""}`;
 
   useEffect(() => {
     if (!pdfBookId || lessonIndex === undefined) return;
@@ -42,6 +49,7 @@ export default function LessonScreen() {
         return;
       }
       setPdfLesson({ book, lesson: savedLesson });
+      getLessonText(book.id, index).then(setLessonText).finally(() => setLessonTextLoaded(true));
     }).catch((error: Error) => setPdfLessonError(error.message));
   }, [pdfBookId, lessonIndex]);
 
@@ -69,7 +77,7 @@ export default function LessonScreen() {
     questions: [],
   } : pdfBookId ? loadingPdfLesson : baseLesson;
   const lessonQuestions = pdfBookId ? generatedQuestions : lessonId?.startsWith("custom-") ? [] : lesson.questions;
-  const groundedExcerpt = pdfBookId ? (pdfLesson?.lesson.excerpt ?? "") : lessonId?.startsWith("custom-") ? "" : `${lesson.summary}\n${lesson.keyIdeas.join("\n")}`;
+  const groundedExcerpt = pdfBookId ? (lessonText ?? pdfLesson?.lesson.excerpt ?? "") : lessonId?.startsWith("custom-") ? "" : `${lesson.summary}\n${lesson.keyIdeas.join("\n")}`;
   const router = useRouter();
   const [section, setSection] = useState<Section>("explain");
   const [answers, setAnswers] = useState<Record<string, number>>({});
@@ -99,6 +107,7 @@ export default function LessonScreen() {
       });
       if (!data.explanation) throw new Error(data.error || "تعذر إنشاء الشرح الآن.");
       setExplanation(data.explanation);
+      if (pdfBookId) AsyncStorage.setItem(explainCacheKey, data.explanation).catch(() => undefined);
     } catch (error) {
       setAiError(error instanceof Error ? error.message : "تعذر الاتصال بخدمة الشرح.");
     } finally {
@@ -136,6 +145,28 @@ export default function LessonScreen() {
       setQuizLoading(false);
     }
   }
+
+  // A saved explanation is reused so reopening a lesson is instant and costs no AI quota.
+  useEffect(() => {
+    if (!pdfBookId) return;
+    AsyncStorage.getItem(explainCacheKey)
+      .then((saved) => {
+        if (saved) {
+          setExplanation(saved);
+          autoExplainTried.current = true;
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => setCacheChecked(true));
+  }, [pdfBookId, explainCacheKey]);
+
+  // Open a lesson → the explanation is prepared automatically (no need to read the raw book text).
+  useEffect(() => {
+    if (!pdfLesson || !lessonTextLoaded || !cacheChecked || autoExplainTried.current || !groundedExcerpt.trim()) return;
+    autoExplainTried.current = true;
+    void requestExplanation();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pdfLesson, lessonTextLoaded, cacheChecked, groundedExcerpt]);
 
   async function submitQuiz() {
     if (submitted || submitting || submitLock.current) return;
@@ -195,23 +226,23 @@ export default function LessonScreen() {
 
         {section === "explain" ? (
           <View style={styles.sectionContent}>
-            {pdfLesson ? <Text style={styles.readingHint}>مقتطف المصدر · الصفحة {pdfLesson.lesson.startPage}{pdfLesson.lesson.endPage > pdfLesson.lesson.startPage ? `–${pdfLesson.lesson.endPage}` : ""}</Text> : null}
+            {pdfLesson ? <Text style={styles.readingHint}>صفحات الدرس في الكتاب · {pdfLesson.lesson.startPage}{pdfLesson.lesson.endPage > pdfLesson.lesson.startPage ? `–${pdfLesson.lesson.endPage}` : ""}</Text> : null}
             {pdfLessonError ? <Text style={styles.error}>{pdfLessonError}</Text> : null}
             <View style={styles.explanationCard}>
-              <View style={styles.explanationHead}><View style={styles.sparkle}><Ionicons name="sparkles" size={16} color={palette.greenDeep} /></View><View style={styles.explainHeading}><Text style={styles.explanationTitle}>{explanation ? "شرح الذكاء الاصطناعي" : pdfLesson ? "نص الدرس من الكتاب" : "الفكرة ببساطة"}</Text><Text style={styles.explanationSource}>{explanation ? "تم إنشاؤه بطلبك" : pdfLesson ? "مقتطف المصدر قبل تبسيطه" : "ملخص تمهيدي توضيحي"}</Text></View></View>
-              <Text style={styles.bodyText}>{explanation || lesson.summary}</Text>
+              <View style={styles.explanationHead}><View style={styles.sparkle}><Ionicons name="sparkles" size={16} color={palette.greenDeep} /></View><View style={styles.explainHeading}><Text style={styles.explanationTitle}>{explanation ? "شرح الذكاء الاصطناعي" : pdfLesson ? (aiLoading ? "نجهّز لك الشرح…" : "الشرح") : "الفكرة ببساطة"}</Text><Text style={styles.explanationSource}>{explanation ? "شرح مبسّط وتفاعلي من نص الدرس" : pdfLesson ? "يُنشأ تلقائيًا من نص الدرس" : "ملخص تمهيدي توضيحي"}</Text></View></View>
+              <Text style={styles.bodyText}>{explanation || (pdfLesson ? (aiLoading ? "لحظات… نقرأ الدرس ونحوّله إلى شرح مبسّط وتفاعلي." : "اضغط الزر أدناه لإنشاء شرح الدرس.") : lesson.summary)}</Text>
               {explanation ? null : (
                 <View style={styles.ideaList}>
                   {lesson.keyIdeas.map((idea, index) => <View key={idea} style={styles.ideaRow}><View style={styles.ideaDot}><Text style={styles.ideaNumber}>{index + 1}</Text></View><Text style={styles.ideaText}>{idea}</Text></View>)}
                 </View>
               )}
             </View>
-            <View style={styles.exampleCard}><View style={styles.exampleTitleRow}><Ionicons name="extension-puzzle-outline" size={17} color="#986523" /><Text style={styles.exampleTitle}>جرّب تربطها بحياتك</Text></View><Text style={styles.exampleText}>{lesson.id === "percentages" ? "إذا كان في سلة ١٠٠ تفاحة وأخذت ٢٥، فقد أخذت ربع السلة؛ أي ٢٥٪ منها." : "فكّر في مثال من يومك تنطبق عليه الفكرة، ثم اشرحه بكلماتك."}</Text></View>
+            {pdfBookId ? null : <View style={styles.exampleCard}><View style={styles.exampleTitleRow}><Ionicons name="extension-puzzle-outline" size={17} color="#986523" /><Text style={styles.exampleTitle}>جرّب تربطها بحياتك</Text></View><Text style={styles.exampleText}>{lesson.id === "percentages" ? "إذا كان في سلة ١٠٠ تفاحة وأخذت ٢٥، فقد أخذت ربع السلة؛ أي ٢٥٪ منها." : "فكّر في مثال من يومك تنطبق عليه الفكرة، ثم اشرحه بكلماتك."}</Text></View>}
             <View style={styles.aiNotice}><Ionicons name="information-circle-outline" size={16} color={palette.greenDeep} /><Text style={styles.aiNoticeText}>إنشاء الشرح يستخدم خدمة الذكاء الاصطناعي وقد يستهلك من رصيد الاستخدام المرتبط بالمشروع.</Text></View>
             {aiError ? <Text style={styles.error}>{aiError}</Text> : null}
             <Pressable disabled={aiLoading} onPress={requestExplanation} style={[styles.aiButton, aiLoading && styles.disabled]}>
               {aiLoading ? <ActivityIndicator color="#fff" size="small" /> : <Ionicons name="sparkles" size={17} color="#fff" />}
-              <Text style={styles.aiButtonText}>{aiLoading ? "نجهز شرحًا لك…" : explanation ? "أنشئ شرحًا جديدًا" : "أنشئ شرحًا بالذكاء الاصطناعي"}</Text>
+              <Text style={styles.aiButtonText}>{aiLoading ? "نجهز شرحًا لك…" : explanation ? "أنشئ شرحًا جديدًا" : "أنشئ الشرح"}</Text>
               {!aiLoading ? <Ionicons name="arrow-back" size={15} color="#fff" /> : null}
             </Pressable>
             <Text style={styles.readingHint}>{pdfLesson ? "عند طلب الشرح، يُرسل مقتطف هذا الدرس فقط؛ لا يُرسل ملف PDF." : lessonId?.startsWith("custom-") ? "لا يتوفر نص مصدر لهذا العنوان اليدوي، لذلك لا يمكن إنشاء شرح مستند إلى الكتاب." : "يستند الشرح إلى محتوى الدرس الظاهر أعلاه."}</Text>

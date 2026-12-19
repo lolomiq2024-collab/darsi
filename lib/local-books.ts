@@ -5,7 +5,10 @@ const ATTEMPTS_KEY = "darsi.quiz-attempts.v1";
 
 export type BookLesson = {
   title: string;
+  unit?: string;
   excerpt: string;
+  /** Full lesson text; only present right after extraction. Stored separately (see lib/book-text.ts). */
+  text?: string;
   startPage: number;
   endPage: number;
 };
@@ -27,6 +30,7 @@ export type SavedBook = {
   lessons?: BookLesson[];
   pageCount?: number;
   lessonsTruncated?: boolean;
+  structure?: "toc" | "pages" | "none";
   extractionStatus?: "ready" | "no-text" | "failed";
   extractionMessage?: string;
 };

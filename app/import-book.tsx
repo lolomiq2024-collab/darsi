@@ -7,6 +7,7 @@ import * as FileSystem from "expo-file-system/legacy";
 import { BrandMark, StudyScreen } from "@/components/study-ui";
 import { palette } from "@/lib/design";
 import { addSavedBook, type SavedBook } from "@/lib/local-books";
+import { storeLessonTexts } from "@/lib/book-text";
 import { extractPdfFromUri, MAX_PDF_BYTES, PDF_SIZE_LIMIT_MESSAGE } from "@/lib/pdf-client";
 import { studySubjects } from "@/lib/study-data";
 
@@ -71,7 +72,8 @@ export default function ImportBookScreen() {
       try {
         setMessage("جارٍ استخراج عناوين الدروس ومقتطفاتها من PDF…");
         const extracted = await extractPdfFromUri(book.uri, file.name, fileSize);
-        book.lessons = extracted.lessons;
+        book.lessons = await storeLessonTexts(book.id, extracted.lessons);
+        book.structure = extracted.structure;
         book.lessonsTruncated = extracted.lessonsTruncated;
         book.pageCount = extracted.pageCount;
         book.extractionStatus = extracted.status;

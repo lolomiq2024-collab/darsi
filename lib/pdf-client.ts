@@ -12,6 +12,7 @@ export type PdfExtractionResult = {
   pageCount: number;
   extractedCharacters: number;
   status: "ready" | "no-text";
+  structure?: "toc" | "pages" | "none";
   message?: string;
 };
 

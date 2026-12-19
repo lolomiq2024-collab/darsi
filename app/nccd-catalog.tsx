@@ -6,6 +6,7 @@ import { BrandMark, StudyScreen } from "@/components/study-ui";
 import { palette } from "@/lib/design";
 import { addSavedBooks, getSavedBooks, type SavedBook } from "@/lib/local-books";
 import { downloadNccdPdf, extractPdfFromUri } from "@/lib/pdf-client";
+import { storeLessonTexts } from "@/lib/book-text";
 import { apiCall } from "@/lib/_core/api";
 import { NCCD_GRADE_PAGES, NCCD_ORIGIN, parseNccdCatalog } from "@/lib/nccd-catalog";
 
@@ -136,8 +137,10 @@ export default function NccdCatalogScreen() {
           extractionMessage = cause instanceof Error ? cause.message : "تعذر استخراج نص الدروس من هذا الملف.";
           extractionFailures += 1;
         }
+        const bookId = stableId(record.pdfUrl);
+        const savedLessons = extraction ? await storeLessonTexts(bookId, extraction.lessons) : [];
         const book: SavedBook = {
-          id: stableId(record.pdfUrl),
+          id: bookId,
           title: record.title,
           fileName,
           subject: record.subject,
@@ -149,7 +152,8 @@ export default function NccdCatalogScreen() {
           sourceType: "nccd",
           size: downloaded.size,
           addedAt: new Date().toISOString(),
-          lessons: extraction?.lessons ?? [],
+          lessons: savedLessons,
+          structure: extraction?.structure,
           lessonsTruncated: extraction?.lessonsTruncated ?? false,
           pageCount: extraction?.pageCount,
           extractionStatus: extraction?.status ?? "failed",
