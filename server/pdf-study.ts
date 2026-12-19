@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { segmentPdfLessonsWithStatus, type PdfPageText } from "../lib/pdf-lessons";
 
 export const MAX_PDF_BYTES = 90 * 1024 * 1024;
@@ -44,14 +45,23 @@ export function orderPdfTextRow(items: Array<{ x: number; text: string; directio
 
 /** Extract plain text in memory only. The caller must not persist the supplied PDF bytes. */
 export async function extractPdfLessons(pdfBytes: Uint8Array, fileName: string) {
+  return extractFromSource({ data: new Uint8Array(pdfBytes) }, fileName);
+}
+
+/** Extract from a local file; pdf.js reads it with range requests instead of loading it all into memory. */
+export async function extractPdfLessonsFromFile(filePath: string, fileName: string) {
+  return extractFromSource({ url: pathToFileURL(filePath).href, disableAutoFetch: true }, fileName);
+}
+
+async function extractFromSource(source: Record<string, unknown>, fileName: string) {
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const document = await pdfjs.getDocument({
-    data: new Uint8Array(pdfBytes),
+    ...source,
     useSystemFonts: true,
     disableFontFace: true,
     isEvalSupported: false,
     verbosity: 0,
-  }).promise;
+  } as Parameters<typeof pdfjs.getDocument>[0]).promise;
   try {
     if (document.numPages > 800) throw new Error("صفحات الكتاب أكثر من الحد المدعوم (800 صفحة).");
     const pages: PdfPageText[] = [];

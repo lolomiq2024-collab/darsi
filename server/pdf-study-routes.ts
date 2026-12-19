@@ -1,37 +1,101 @@
-import express, { type Express, type RequestHandler } from "express";
-import { extractPdfLessons, MAX_PDF_BYTES, validatePdfBytes, validatePdfExtractionInput } from "./pdf-study";
+import express, { type Express, type Request, type Response } from "express";
+import { createWriteStream } from "node:fs";
+import { mkdtemp, open, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { extractPdfLessons, extractPdfLessonsFromFile, MAX_PDF_BYTES, validatePdfBytes, validatePdfExtractionInput } from "./pdf-study";
 
-const parsePdfRequest: RequestHandler = (req, res, next) => {
-  if (req.is("application/pdf")) {
-    return express.raw({ type: "application/pdf", limit: "100mb", inflate: false })(req, res, next);
+const FAILURE_MESSAGE = "تعذر قراءة هذا PDF. تأكد من سلامة الملف؛ إذا كان مصورًا فقد يحتاج إلى OCR غير متاح في هذه النسخة.";
+
+function failureMessage(error: unknown) {
+  return error instanceof Error && error.message.startsWith("صفحات الكتاب") ? error.message : FAILURE_MESSAGE;
+}
+
+/** Stream the raw PDF body to a temporary file so the whole book is never held in memory. */
+async function handleBinaryPdf(req: Request, res: Response) {
+  const fileName = typeof req.query.fileName === "string" ? req.query.fileName.trim().slice(0, 160) : "";
+  if (!fileName || !/\.pdf$/i.test(fileName)) {
+    res.status(400).json({ error: "اسم الملف غير صالح؛ اختر ملف PDF." });
+    return;
   }
-  if (req.is("application/json")) {
-    return express.json({ limit: "70mb" })(req, res, next);
+  const declared = Number(req.headers["content-length"]);
+  if (Number.isFinite(declared) && declared > MAX_PDF_BYTES) {
+    res.status(413).json({ error: "حجم الملف أكبر من الحد المسموح به (90 ميغابايت)." });
+    return;
   }
-  res.status(415).json({ error: "أرسل الكتاب بصيغة PDF." });
-};
+
+  const dir = await mkdtemp(join(tmpdir(), "darsi-pdf-"));
+  const filePath = join(dir, "book.pdf");
+  try {
+    let received = 0;
+    let tooLarge = false;
+    await new Promise<void>((resolve, reject) => {
+      const out = createWriteStream(filePath);
+      req.on("data", (chunk: Buffer) => {
+        received += chunk.length;
+        if (received > MAX_PDF_BYTES && !tooLarge) {
+          tooLarge = true;
+          req.unpipe(out);
+          out.destroy();
+          resolve();
+        }
+      });
+      req.on("error", reject);
+      out.on("error", reject);
+      out.on("finish", resolve);
+      req.pipe(out);
+    });
+    if (tooLarge) {
+      res.status(413).json({ error: "حجم الملف أكبر من الحد المسموح به (90 ميغابايت)." });
+      return;
+    }
+    if (!received) {
+      res.status(400).json({ error: "حجم ملف PDF يتجاوز الحد البالغ 90 ميغابايت أو أن الملف فارغ." });
+      return;
+    }
+    const handle = await open(filePath, "r");
+    const header = Buffer.alloc(5);
+    await handle.read(header, 0, 5, 0);
+    await handle.close();
+    if (header.toString("ascii") !== "%PDF-") {
+      res.status(400).json({ error: "الملف المختار ليس ملف PDF صالحًا." });
+      return;
+    }
+    try {
+      res.json(await extractPdfLessonsFromFile(filePath, fileName));
+    } catch (error) {
+      res.status(422).json({ error: failureMessage(error) });
+    }
+  } catch {
+    if (!res.headersSent) res.status(500).json({ error: "تعذر استقبال الكتاب. أعد المحاولة." });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
 
 export function registerPdfStudyRoutes(app: Express) {
-  app.post("/api/study/extract-pdf", parsePdfRequest, async (req, res) => {
-    const validated = Buffer.isBuffer(req.body)
-      ? validatePdfBytes(req.query.fileName, req.body)
-      : validatePdfExtractionInput(req.body);
+  app.post("/api/study/extract-pdf", async (req, res, next) => {
+    if (req.is("application/pdf")) {
+      await handleBinaryPdf(req, res);
+      return;
+    }
+    if (req.is("application/json")) {
+      express.json({ limit: "70mb" })(req, res, next);
+      return;
+    }
+    res.status(415).json({ error: "أرسل الكتاب بصيغة PDF." });
+  }, async (req, res) => {
+    // Legacy JSON/Base64 clients.
+    const validated = validatePdfExtractionInput(req.body);
     if (!validated.value) {
-      if (Buffer.isBuffer(req.body)) req.body.fill(0);
       res.status(400).json({ error: validated.error });
       return;
     }
     const bytes = validated.value.pdfBytes;
-    if (bytes.byteLength > MAX_PDF_BYTES) {
-      bytes.fill(0);
-      res.status(413).json({ error: "حجم الملف أكبر من الحد المسموح به (90 ميغابايت)." });
-      return;
-    }
     try {
-      const extracted = await extractPdfLessons(bytes, validated.value.fileName);
-      res.json(extracted);
+      res.json(await extractPdfLessons(bytes, validated.value.fileName));
     } catch (error) {
-      res.status(422).json({ error: error instanceof Error && error.message.startsWith("صفحات الكتاب") ? error.message : "تعذر قراءة هذا PDF. تأكد من سلامة الملف؛ إذا كان مصورًا فقد يحتاج إلى OCR غير متاح في هذه النسخة." });
+      res.status(422).json({ error: failureMessage(error) });
     } finally {
       bytes.fill(0);
     }
