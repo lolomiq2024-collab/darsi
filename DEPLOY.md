@@ -24,3 +24,10 @@
 2. انتظر 15–30 دقيقة حتى يظهر علامة ✓ خضراء.
 3. افتح Releases في صفحة المستودع الرئيسية، ونزّل `darsi.apk` من أحدث إصدار.
 ملاحظة: الـAPK مُوقَّع بمفتاح تجريبي (مناسب للتوزيع المباشر، وغير مناسب لمتجر Play).
+
+## بديل مجاني بذاكرة أكبر: Hugging Face Spaces
+1. أنشئ حسابًا على huggingface.co ثم Space جديدًا: SDK = Docker (Blank)، الحجم CPU basic (مجاني).
+2. في Settings ← Variables and secrets أضف: `AI_API_KEY` (Secret) و`AI_API_URL` و`AI_MODEL` (Variables).
+3. أنشئ Access Token بصلاحية Write (Settings ← Access Tokens).
+4. في GitHub: Settings ← Secrets and variables ← Actions، أضف `HF_TOKEN` (الرمز) و`HF_SPACE` (بالشكل `username/space-name`).
+5. شغّل Actions ← Sync to Hugging Face Space. عنوان الخادم: `https://username-space-name.hf.space`.
