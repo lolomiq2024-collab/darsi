@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: darsi-api
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm build
+    startCommand: pnpm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: AI_API_URL
+        value: https://generativelanguage.googleapis.com/v1beta/openai
+      - key: AI_MODEL
+        value: gemini-2.0-flash
+      # القيم السرية: تُدخل يدويًا في لوحة Render ولا تُكتب هنا
+      - key: AI_API_KEY
+        sync: false
+      - key: YOUTUBE_API_KEY
+        sync: false
