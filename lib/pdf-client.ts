@@ -17,7 +17,7 @@ export type PdfExtractionResult = {
 
 function extractionUrl(fileName: string): string {
   const base = getApiBaseUrl().replace(/\/$/, "");
-  const query = new URLSearchParams({ fileName }).toString();
+  const query = new URLSearchParams({ fileName, async: "1" }).toString();
   return `${base}/api/study/extract-pdf?${query}`;
 }
 
@@ -36,7 +36,41 @@ async function wakeServer(): Promise<void> {
   }
 }
 
-function parseExtractionResponse(status: number, body: string): PdfExtractionResult {
+/** The server accepts the upload immediately and processes it in the background; poll until it finishes (up to 10 min). */
+async function pollExtractionJob(jobId: string): Promise<PdfExtractionResult> {
+  const base = getApiBaseUrl().replace(/\/$/, "");
+  const deadline = Date.now() + 10 * 60_000;
+  let failures = 0;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    try {
+      const response = await fetch(`${base}/api/study/extract-pdf/${encodeURIComponent(jobId)}`, { headers: { Accept: "application/json" } });
+      const text = await response.text();
+      let payload: { status?: string; result?: PdfExtractionResult; error?: string } | null = null;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = null;
+      }
+      if (response.status === 404 && payload?.error) throw new Error(payload.error);
+      if (payload?.status === "done" && payload.result && Array.isArray(payload.result.lessons)) return payload.result;
+      if (payload?.status === "error") throw new Error(payload.error || "تعذر استخراج نص الدروس من الكتاب.");
+      failures = payload ? 0 : failures + 1;
+    } catch (error) {
+      if (error instanceof Error && !/network|fetch|failed/i.test(error.message)) throw error;
+      failures += 1;
+    }
+    if (failures >= 10) throw new Error("انقطع الاتصال بالخادم أثناء المعالجة. أعد المحاولة.");
+  }
+  throw new Error("استغرقت معالجة الكتاب وقتًا أطول من المتوقع. أعد المحاولة لاحقًا.");
+}
+
+function parseAcceptedJob(status: number, body: string): Promise<PdfExtractionResult> | PdfExtractionResult {
+  const parsed = parseExtractionResponse(status, body, true);
+  return parsed;
+}
+
+function parseExtractionResponse(status: number, body: string, allowJob = false): PdfExtractionResult | Promise<PdfExtractionResult> {
   let payload: unknown;
   try {
     payload = JSON.parse(body);
@@ -49,6 +83,9 @@ function parseExtractionResponse(status: number, body: string): PdfExtractionRes
   if (status < 200 || status >= 300) {
     const error = payload && typeof payload === "object" && "error" in payload && typeof payload.error === "string" ? payload.error : "تعذر استخراج نص الدروس من الكتاب.";
     throw new Error(error);
+  }
+  if (allowJob && payload && typeof payload === "object" && "jobId" in payload && typeof payload.jobId === "string") {
+    return pollExtractionJob(payload.jobId);
   }
   if (!payload || typeof payload !== "object" || !("lessons" in payload) || !Array.isArray(payload.lessons)) {
     throw new Error("وصل رد غير صالح من خدمة معالجة الكتاب.");
@@ -78,7 +115,7 @@ export async function extractPdfFromUri(uri: string, fileName: string, size?: nu
       const sizeMb = info.size ? ` (${(info.size / 1048576).toFixed(1)}MB)` : "";
       throw new Error(`تعذر إرسال الكتاب${sizeMb} إلى الخادم. تحقق من الاتصال ثم أعد المحاولة. التفاصيل: ${detail}`);
     }
-    return parseExtractionResponse(response.status, response.body);
+    return parseAcceptedJob(response.status, response.body);
   }
 
   const localResponse = await fetch(uri);
@@ -93,7 +130,7 @@ export async function extractPdfFromUri(uri: string, fileName: string, size?: nu
     credentials: "include",
     body: blob,
   });
-  return parseExtractionResponse(response.status, await response.text());
+  return parseAcceptedJob(response.status, await response.text());
 }
 
 function safePdfName(fileName: string): string {

@@ -83,6 +83,8 @@ async function extractFromSource(source: Record<string, unknown>, fileName: stri
         .join("\n");
       pages.push({ page: pageNumber, text });
       page.cleanup();
+      // Keep the event loop responsive (health checks, job polling) on slow CPUs.
+      await new Promise((resolve) => setImmediate(resolve));
     }
     const segmented = segmentPdfLessonsWithStatus(pages, fileName.replace(/\.pdf$/i, ""));
     const { lessons, truncated: lessonsTruncated } = segmented;

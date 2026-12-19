@@ -1,4 +1,5 @@
 import express, { type Express, type Request, type Response } from "express";
+import { randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +10,21 @@ const FAILURE_MESSAGE = "تعذر قراءة هذا PDF. تأكد من سلام�
 
 function failureMessage(error: unknown) {
   return error instanceof Error && error.message.startsWith("صفحات الكتاب") ? error.message : FAILURE_MESSAGE;
+}
+
+type ExtractionJob = { status: "processing" | "done" | "error"; result?: unknown; error?: string; httpStatus?: number };
+const jobs = new Map<string, ExtractionJob>();
+const MAX_RUNNING_JOBS = 2;
+const JOB_TTL_MS = 30 * 60_000;
+
+function runningJobs() {
+  let count = 0;
+  for (const job of jobs.values()) if (job.status === "processing") count += 1;
+  return count;
+}
+
+function scheduleJobCleanup(id: string) {
+  setTimeout(() => jobs.delete(id), JOB_TTL_MS).unref();
 }
 
 /** Stream the raw PDF body to a temporary file so the whole book is never held in memory. */
@@ -28,6 +44,7 @@ async function handleBinaryPdf(req: Request, res: Response) {
   console.log(`[pdf] upload started, declared=${Number.isFinite(declared) ? declared : "unknown"} bytes`);
   req.on("aborted", () => console.warn("[pdf] client aborted the upload"));
   const dir = await mkdtemp(join(tmpdir(), "darsi-pdf-"));
+  let keepDir = false;
   const filePath = join(dir, "book.pdf");
   try {
     let received = 0;
@@ -64,6 +81,31 @@ async function handleBinaryPdf(req: Request, res: Response) {
       res.status(400).json({ error: "الملف المختار ليس ملف PDF صالحًا." });
       return;
     }
+    if (req.query.async === "1") {
+      if (runningJobs() >= MAX_RUNNING_JOBS) {
+        res.status(429).json({ error: "الخادم مشغول بمعالجة كتب أخرى. أعد المحاولة بعد دقيقة." });
+        return;
+      }
+      const jobId = randomUUID();
+      jobs.set(jobId, { status: "processing" });
+      keepDir = true;
+      res.status(202).json({ jobId });
+      console.log(`[pdf] job ${jobId.slice(0, 8)} accepted (${received} bytes) in ${Date.now() - startedAt}ms`);
+      void (async () => {
+        try {
+          const result = await extractPdfLessonsFromFile(filePath, fileName);
+          jobs.set(jobId, { status: "done", result });
+          console.log(`[pdf] job ${jobId.slice(0, 8)} done in ${Date.now() - startedAt}ms, rss=${Math.round(process.memoryUsage().rss / 1048576)}MB`);
+        } catch (error) {
+          console.error(`[pdf] job ${jobId.slice(0, 8)} failed:`, error instanceof Error ? error.message : "unknown");
+          jobs.set(jobId, { status: "error", error: failureMessage(error) });
+        } finally {
+          scheduleJobCleanup(jobId);
+          await rm(dir, { recursive: true, force: true });
+        }
+      })();
+      return;
+    }
     console.log(`[pdf] received ${received} bytes in ${Date.now() - startedAt}ms, rss=${Math.round(process.memoryUsage().rss / 1048576)}MB`);
     try {
       res.json(await extractPdfLessonsFromFile(filePath, fileName));
@@ -76,11 +118,22 @@ async function handleBinaryPdf(req: Request, res: Response) {
     console.error("[pdf] upload failed:", error instanceof Error ? error.message : "unknown");
     if (!res.headersSent) res.status(500).json({ error: "تعذر استقبال الكتاب. أعد المحاولة." });
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    if (!keepDir) await rm(dir, { recursive: true, force: true });
   }
 }
 
 export function registerPdfStudyRoutes(app: Express) {
+  app.get("/api/study/extract-pdf/:id", (req, res) => {
+    const job = jobs.get(String(req.params.id));
+    if (!job) {
+      res.status(404).json({ error: "انتهت صلاحية مهمة المعالجة أو أن الخادم أُعيد تشغيله. أعد المحاولة." });
+      return;
+    }
+    if (job.status === "processing") res.json({ status: "processing" });
+    else if (job.status === "done") res.json({ status: "done", result: job.result });
+    else res.json({ status: "error", error: job.error });
+  });
+
   app.post("/api/study/extract-pdf", async (req, res, next) => {
     if (req.is("application/pdf")) {
       await handleBinaryPdf(req, res);
