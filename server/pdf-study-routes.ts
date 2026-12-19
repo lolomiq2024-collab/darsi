@@ -24,6 +24,9 @@ async function handleBinaryPdf(req: Request, res: Response) {
     return;
   }
 
+  const startedAt = Date.now();
+  console.log(`[pdf] upload started, declared=${Number.isFinite(declared) ? declared : "unknown"} bytes`);
+  req.on("aborted", () => console.warn("[pdf] client aborted the upload"));
   const dir = await mkdtemp(join(tmpdir(), "darsi-pdf-"));
   const filePath = join(dir, "book.pdf");
   try {
@@ -61,12 +64,16 @@ async function handleBinaryPdf(req: Request, res: Response) {
       res.status(400).json({ error: "الملف المختار ليس ملف PDF صالحًا." });
       return;
     }
+    console.log(`[pdf] received ${received} bytes in ${Date.now() - startedAt}ms, rss=${Math.round(process.memoryUsage().rss / 1048576)}MB`);
     try {
       res.json(await extractPdfLessonsFromFile(filePath, fileName));
+      console.log(`[pdf] extraction done in ${Date.now() - startedAt}ms, rss=${Math.round(process.memoryUsage().rss / 1048576)}MB`);
     } catch (error) {
+      console.error("[pdf] extraction failed:", error instanceof Error ? error.message : "unknown");
       res.status(422).json({ error: failureMessage(error) });
     }
-  } catch {
+  } catch (error) {
+    console.error("[pdf] upload failed:", error instanceof Error ? error.message : "unknown");
     if (!res.headersSent) res.status(500).json({ error: "تعذر استقبال الكتاب. أعد المحاولة." });
   } finally {
     await rm(dir, { recursive: true, force: true });

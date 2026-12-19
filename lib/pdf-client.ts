@@ -74,7 +74,9 @@ export async function extractPdfFromUri(uri: string, fileName: string, size?: nu
         headers: { "Content-Type": "application/pdf", Accept: "application/json" },
       });
     } catch (cause) {
-      throw new Error("تعذر إرسال الكتاب بأمان من الجهاز. تحقق من الاتصال ثم أعد المحاولة.");
+      const detail = cause instanceof Error ? cause.message.slice(0, 160) : "";
+      const sizeMb = info.size ? ` (${(info.size / 1048576).toFixed(1)}MB)` : "";
+      throw new Error(`تعذر إرسال الكتاب${sizeMb} إلى الخادم. تحقق من الاتصال ثم أعد المحاولة. التفاصيل: ${detail}`);
     }
     return parseExtractionResponse(response.status, response.body);
   }
