@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { segmentPdfLessons, segmentPdfLessonsWithStatus } from "../lib/pdf-lessons";
 import { MAX_PDF_BYTES, buildPdfTextLines, orderPdfTextRow, validatePdfBytes, validatePdfExtractionInput } from "../server/pdf-study";
+import { buildTocLessons, parseTocResponse, resolvePrintedOffset } from "../server/pdf-toc";
+import { detectPrintedPageNumber } from "../server/pdf-study";
 import { parseGeneratedQuiz, validateGroundedLessonRequest } from "../server/study";
 
 const pdfBase64 = Buffer.from("%PDF-1.7\nlocal fixture", "ascii").toString("base64");
@@ -103,5 +105,45 @@ describe("source-grounded study route contracts", () => {
     const questions = (JSON.parse(valid) as { questions: unknown[] }).questions;
     expect(parseGeneratedQuiz(JSON.stringify({ questions: questions.slice(0, 2) }))).toBeNull();
     expect(parseGeneratedQuiz(JSON.stringify({ questions: [{ prompt: "سؤال", options: ["أ"], correctIndex: 9, explanation: "" }] }))).toBeNull();
+  });
+});
+
+describe("table-of-contents lesson structure", () => {
+  it("parses the model's JSON (even inside fences), sorts by page and rejects bad rows", () => {
+    const answer = "```json\n" + JSON.stringify({ lessons: [
+      { unit: "الوحدة الثانية", title: "الدرس الثالث: الخلية", page: 40 },
+      { unit: "الوحدة الأولى", title: "الدرس الأول: المادة", page: 10 },
+      { unit: "", title: "x", page: 12 },
+      { unit: "", title: "درس بلا صفحة", page: "abc" },
+      { unit: "الوحدة الأولى", title: "الدرس الثاني: الطاقة", page: 22 },
+    ] }) + "\n```";
+    const entries = parseTocResponse(answer);
+    expect(entries?.map((entry) => entry.page)).toEqual([10, 22, 40]);
+    expect(parseTocResponse("لا يوجد فهرس")).toBeNull();
+    expect(parseTocResponse('{"lessons":[{"title":"واحد","page":3}]}')).toBeNull();
+  });
+
+  it("finds the printed-page offset and builds lessons covering whole page ranges", () => {
+    // PDF page n shows printed number n-4 (4 front-matter pages).
+    const pages = Array.from({ length: 40 }, (_, index) => ({ page: index + 1, text: `نص الصفحة ${index + 1} من الكتاب المدرسي`, printed: index + 1 > 4 ? index + 1 - 4 : undefined }));
+    const offset = resolvePrintedOffset(pages);
+    expect(offset).toBe(4);
+    const entries = [{ title: "الدرس الأول", unit: "الوحدة الأولى", page: 5 }, { title: "الدرس الثاني", unit: "الوحدة الأولى", page: 15 }, { title: "الدرس الثالث", unit: "الوحدة الثانية", page: 30 }];
+    const lessons = buildTocLessons(entries, pages, offset!, 40)!;
+    expect(lessons.map((lesson) => [lesson.startPage, lesson.endPage])).toEqual([[9, 18], [19, 33], [34, 40]]);
+    expect(lessons[0].text).toContain("نص الصفحة 9");
+    expect(lessons[0].text).toContain("نص الصفحة 18");
+    expect(lessons[0].text).not.toContain("نص الصفحة 19");
+  });
+
+  it("refuses to guess an offset when printed numbers are missing or inconsistent", () => {
+    expect(resolvePrintedOffset([{ page: 1, text: "a" }, { page: 2, text: "b" }])).toBeNull();
+    expect(resolvePrintedOffset([{ page: 5, text: "a", printed: 1 }, { page: 6, text: "b", printed: 9 }, { page: 7, text: "c", printed: 30 }])).toBeNull();
+  });
+
+  it("reads Arabic-Indic printed page numbers from the bottom edge only", () => {
+    const item = (text: string, y: number) => ({ x: 300, y, width: 10, height: 10, text, direction: "rtl" as const });
+    expect(detectPrintedPageNumber([item("نص", 400), item("١٢", 30)], 0, 800)).toBe(12);
+    expect(detectPrintedPageNumber([item("12", 400)], 0, 800)).toBeUndefined();
   });
 });

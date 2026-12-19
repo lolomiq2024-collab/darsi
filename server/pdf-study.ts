@@ -1,5 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { segmentPdfLessonsWithStatus, type PdfPageText } from "../lib/pdf-lessons";
+import { getAiConfig } from "./ai";
+import { buildTocLessons, extractTocEntries, resolvePrintedOffset, type PageText } from "./pdf-toc";
 
 export const MAX_PDF_BYTES = 90 * 1024 * 1024;
 const MAX_BASE64_CHARS = Math.ceil(MAX_PDF_BYTES * 4 / 3) + 8;
@@ -103,6 +105,42 @@ export async function extractPdfLessonsFromFile(filePath: string, fileName: stri
   return extractFromSource({ url: pathToFileURL(filePath).href, disableAutoFetch: true }, fileName);
 }
 
+const ARABIC_INDIC_DIGITS = "٠١٢٣٤٥٦٧٨٩";
+
+/** The printed page number: a lone 1–4 digit item near the bottom (preferred) or top edge of the page. */
+export function detectPrintedPageNumber(items: PdfTextItem[], pageBottom: number, pageHeight: number): number | undefined {
+  const candidates = items
+    .map((item) => ({ item, value: item.text.trim().replace(/[٠-٩]/g, (digit) => String(ARABIC_INDIC_DIGITS.indexOf(digit))) }))
+    .filter(({ value }) => /^\d{1,4}$/.test(value));
+  const edge = (zone: (relativeY: number) => boolean) => candidates.find(({ item }) => zone((item.y - pageBottom) / pageHeight));
+  const found = edge((y) => y < 0.12) ?? edge((y) => y > 0.9);
+  const value = found ? Number(found.value) : NaN;
+  return Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+async function lessonsFromToc(pages: PageText[], numPages: number) {
+  const ai = getAiConfig();
+  if (!ai) return null;
+  try {
+    const offset = resolvePrintedOffset(pages);
+    if (offset === null) {
+      console.warn("[pdf] no reliable printed page numbers; skipping TOC");
+      return null;
+    }
+    const entries = await extractTocEntries(pages, ai);
+    if (!entries) {
+      console.warn("[pdf] AI returned no usable table of contents");
+      return null;
+    }
+    const lessons = buildTocLessons(entries, pages, offset, numPages);
+    console.log(`[pdf] TOC lessons: ${lessons?.length ?? 0} (offset ${offset})`);
+    return lessons;
+  } catch (error) {
+    console.warn("[pdf] TOC extraction failed:", error instanceof Error ? error.message : "unknown");
+    return null;
+  }
+}
+
 async function extractFromSource(source: Record<string, unknown>, fileName: string) {
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const document = await pdfjs.getDocument({
@@ -114,7 +152,7 @@ async function extractFromSource(source: Record<string, unknown>, fileName: stri
   } as Parameters<typeof pdfjs.getDocument>[0]).promise;
   try {
     if (document.numPages > 800) throw new Error("صفحات الكتاب أكثر من الحد المدعوم (800 صفحة).");
-    const pages: PdfPageText[] = [];
+    const pages: Array<PdfPageText & { printed?: number }> = [];
     for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
       const page = await document.getPage(pageNumber);
       const content = await page.getTextContent();
@@ -128,18 +166,30 @@ async function extractFromSource(source: Record<string, unknown>, fileName: stri
         direction: "dir" in item && item.dir === "rtl" ? "rtl" : "ltr",
       }));
       const text = buildPdfTextLines(positioned).join("\n");
-      pages.push({ page: pageNumber, text });
+      const [, viewBottom = 0, , viewTop = 842] = page.view ?? [];
+      pages.push({ page: pageNumber, text, printed: detectPrintedPageNumber(positioned, viewBottom, Math.max(1, viewTop - viewBottom)) });
       page.cleanup();
       // Keep the event loop responsive (health checks, job polling) on slow CPUs.
       await new Promise((resolve) => setImmediate(resolve));
     }
+    const extractedCharacters = pages.reduce((sum, page) => sum + page.text.length, 0);
+    if (!extractedCharacters) {
+      return { lessons: [], lessonsTruncated: false, pageCount: document.numPages, extractedCharacters, status: "no-text" as const, structure: "none" as const, message: "لم نعثر على نص قابل للاستخراج. قد يكون الكتاب مصورًا/ممسوحًا ضوئيًا؛ بقي ملف PDF محفوظًا ويمكنك إدخال فهرس الدروس يدويًا." };
+    }
+
+    // Preferred: the book's own table of contents, read by the AI model and mapped to printed page numbers.
+    const tocLessons = await lessonsFromToc(pages, document.numPages);
+    if (tocLessons) {
+      return { lessons: tocLessons, lessonsTruncated: false, pageCount: document.numPages, extractedCharacters, status: "ready" as const, structure: "toc" as const };
+    }
+
+    // Fallback: heading detection or one entry per page.
     const segmented = segmentPdfLessonsWithStatus(pages, fileName.replace(/\.pdf$/i, ""));
     const { lessons, truncated: lessonsTruncated } = segmented;
-    const extractedCharacters = pages.reduce((sum, page) => sum + page.text.length, 0);
-    if (!extractedCharacters || !lessons.length) {
-      return { lessons: [], lessonsTruncated: false, pageCount: document.numPages, extractedCharacters, status: "no-text" as const, message: "لم نعثر على نص قابل للاستخراج. قد يكون الكتاب مصورًا/ممسوحًا ضوئيًا؛ بقي ملف PDF محفوظًا ويمكنك إدخال فهرس الدروس يدويًا." };
+    if (!lessons.length) {
+      return { lessons: [], lessonsTruncated: false, pageCount: document.numPages, extractedCharacters, status: "no-text" as const, structure: "none" as const, message: "لم نعثر على نص قابل للاستخراج. قد يكون الكتاب مصورًا/ممسوحًا ضوئيًا؛ بقي ملف PDF محفوظًا ويمكنك إدخال فهرس الدروس يدويًا." };
     }
-    return { lessons, lessonsTruncated, pageCount: document.numPages, extractedCharacters, status: "ready" as const };
+    return { lessons: lessons.map((lesson) => ({ ...lesson, unit: "", text: lesson.excerpt })), lessonsTruncated, pageCount: document.numPages, extractedCharacters, status: "ready" as const, structure: "pages" as const };
   } finally {
     await document.destroy();
   }

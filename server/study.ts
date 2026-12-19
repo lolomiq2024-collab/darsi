@@ -1,4 +1,5 @@
 import type { Express, Request } from "express";
+import { chatCompletion, getAiConfig } from "./ai";
 
 type SearchItem = {
   id: { videoId?: string };
@@ -15,31 +16,6 @@ const videoCache = new Map<string, { expiresAt: number; payload: object }>();
 // Best-effort process-local throttle. Production deployments needing durable per-user quotas
 // should move this to authenticated, shared storage; restarts/replicas reset this counter.
 const aiRequests = new Map<string, number[]>();
-
-type ChatMessage = { role: "system" | "user"; content: string };
-
-// Generic OpenAI-compatible chat-completions client. Works with Gemini, OpenAI, Groq, OpenRouter, etc.
-// Configure with AI_API_URL (base URL, e.g. https://generativelanguage.googleapis.com/v1beta/openai),
-// AI_API_KEY and AI_MODEL.
-function getAiConfig() {
-  const apiUrl = process.env.AI_API_URL;
-  const apiKey = process.env.AI_API_KEY;
-  const model = process.env.AI_MODEL;
-  if (!apiUrl || !apiKey || !model) return null;
-  return { apiUrl: apiUrl.replace(/\/$/, ""), apiKey, model };
-}
-
-async function chatCompletion(config: NonNullable<ReturnType<typeof getAiConfig>>, messages: ChatMessage[]): Promise<string | null> {
-  const upstream = await fetch(`${config.apiUrl}/chat/completions`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: config.model, messages }),
-    signal: AbortSignal.timeout(25_000),
-  });
-  const data = (await upstream.json()) as { choices?: Array<{ message?: { content?: string } }>; error?: unknown };
-  if (!upstream.ok || data.error) return null;
-  return data.choices?.[0]?.message?.content ?? "";
-}
 
 function clientKey(req: Request) {
   return req.ip || req.socket.remoteAddress || "unknown";
@@ -60,7 +36,7 @@ export function validateGroundedLessonRequest(body: unknown): { value?: { lesson
   const text = (key: string, limit: number) => typeof record[key] === "string" ? record[key].trim().slice(0, limit) : "";
   const lessonTitle = text("lessonTitle", 160);
   const subject = text("subject", 80);
-  const excerpt = text("excerpt", 6000);
+  const excerpt = text("excerpt", 30000);
   if (!lessonTitle || !subject) return { error: "يلزم تحديد المادة وعنوان الدرس." };
   if (excerpt.length < 20) return { error: "لا يوجد مقتطف كافٍ من نص الدرس؛ لا يمكن إنشاء محتوى مستند إلى الكتاب دون نص مصدر." };
   return { value: { lessonTitle, subject, grade: text("grade", 80), edition: text("edition", 80), excerpt } };
@@ -83,6 +59,21 @@ export function parseGeneratedQuiz(content: string): Array<{ id: string; prompt:
     return null;
   }
 }
+
+const EXPLAIN_SYSTEM_PROMPT = [
+  "أنت معلّم عربي ودود وذكي تشرح لطالب في الصف المذكور.",
+  "ستستلم نص درس مستخرجًا من كتاب مدرسي. قد يحتوي النص مسافات زائدة أو حروفًا مفصولة أو أخطاء استخراج؛ أصلحها بذكاء واستنتج المعنى الصحيح.",
+  "لا تنسخ جمل الكتاب ولا تقرأه كما هو. أعد شرح الأفكار بأسلوبك وبلغة بسيطة تناسب عمر الطالب، مع أمثلة من حياته اليومية.",
+  "اعتمد على محتوى الدرس فقط ولا تضف مفاهيم من خارجه. إن كان النص ناقصًا أو غير واضح فقل ذلك صراحة.",
+  "اجعل الشرح تفاعليًا ومحفّزًا، ولا تستخدم رموز Markdown مثل ** أو # أو ---. استخدم عناوين نصية قصيرة وإيموجي خفيفة.",
+  "الترتيب: 1) مقدمة تشويقية بسؤال أو موقف قصير. 2) من ٣ إلى ٦ أفكار؛ لكل فكرة: شرح مبسط، ثم مثال، ثم سؤال «فكّر» موجّه للطالب. 3) «جرّب بنفسك»: ٣ أسئلة قصيرة. 4) «الإجابات»: إجابات مختصرة لأسئلة «فكّر» و«جرّب بنفسك». 5) «الخلاصة» في ٣ أسطر.",
+].join("\n");
+
+const QUIZ_SYSTEM_PROMPT = [
+  "أنشئ اختبارًا عربيًا من 3 إلى 5 أسئلة اختيار من متعدد، مستندًا حصريًا إلى نص الدرس المرسل (قد يحتوي أخطاء استخراج؛ افهم المعنى).",
+  "لا تسأل عن معلومة غير واردة فيه، وغطِّ أجزاءً مختلفة من الدرس.",
+  'أعد JSON فقط بالشكل {"questions":[{"prompt":"...","options":["...","...","..."],"correctIndex":0,"explanation":"..."}]} واجعل الإجابة الصحيحة واحدة ومبررة من النص.',
+].join("\n");
 
 export function registerStudyRoutes(app: Express) {
   app.get("/api/study/videos", async (req, res) => {
@@ -110,8 +101,9 @@ export function registerStudyRoutes(app: Express) {
         part: "snippet",
         type: "video",
         maxResults: "10",
-        q: `${query} ${edition}`.trim(),
-        order: "viewCount",
+        q: `${query} شرح ${edition}`.trim(),
+        order: "relevance",
+        videoEmbeddable: "true",
         regionCode: "SA",
         relevanceLanguage: "ar",
         key: apiKey,
@@ -141,7 +133,7 @@ export function registerStudyRoutes(app: Express) {
           editionMatch,
           matchNote: editionMatch ? "ذُكرت الطبعة في العنوان أو الوصف" : "الطبعة غير مؤكدة في الوصف",
         };
-      }).sort((a, b) => Number(b.editionMatch) - Number(a.editionMatch) || b.views - a.views);
+      }).sort((a, b) => Number(b.editionMatch) - Number(a.editionMatch) || ids.indexOf(a.id) - ids.indexOf(b.id));
 
       const payload = { configured: true, videos };
       videoCache.set(cacheKey, { expiresAt: Date.now() + 5 * 60_000, payload });
@@ -177,9 +169,9 @@ export function registerStudyRoutes(app: Express) {
     aiRequests.set(key, [...recent, now]);
     try {
       const content = await chatCompletion(ai, [
-            { role: "system", content: "أنت معلم عربي لطيف ودقيق. اشرح بلغة مبسطة ومناسبة للصف بالاعتماد حصريًا على مقتطف الدرس المرسل. لا تضف حقائق أو أمثلة تخصصية غير موجودة فيه؛ إذا كان النص غير كافٍ فقل ذلك صراحة. نظّم الإجابة إلى فكرة الدرس، شرح واضح، وخلاصة. لا تدّع الاطلاع على صفحات أخرى." },
-            { role: "user", content: `المادة: ${subject}\nالصف: ${grade || "غير محدد"}\nالطبعة: ${edition || "غير محددة"}\nالدرس: ${lessonTitle}\n\nمقتطف الدرس المصدر:\n${excerpt}` },
-      ]);
+        { role: "system", content: EXPLAIN_SYSTEM_PROMPT },
+        { role: "user", content: `المادة: ${subject}\nالصف: ${grade || "غير محدد"}\nالطبعة: ${edition || "غير محددة"}\nالدرس: ${lessonTitle}\n\nنص الدرس من الكتاب:\n${excerpt}` },
+      ], 90_000);
       if (content === null) {
         res.status(502).json({ error: "لم يتمكن المساعد من إنشاء الشرح الآن. احتفظنا ببيانات الدرس؛ جرّب مرة أخرى لاحقًا." });
         return;
@@ -218,9 +210,9 @@ export function registerStudyRoutes(app: Express) {
     const { lessonTitle, subject, grade, edition, excerpt } = validated.value;
     try {
       const content = await chatCompletion(ai, [
-          { role: "system", content: "أنشئ اختبارًا عربيًا من 3 إلى 5 أسئلة اختيار من متعدد، مستندًا حصريًا إلى مقتطف الدرس. لا تسأل عن معلومة غير واردة فيه. أعد JSON فقط بالشكل {\"questions\":[{\"prompt\":\"...\",\"options\":[\"...\",\"...\",\"...\"],\"correctIndex\":0,\"explanation\":\"...\"}]} واجعل الإجابة الصحيحة واحدة ومبررة من النص." },
-          { role: "user", content: `المادة: ${subject}\nالصف: ${grade || "غير محدد"}\nالطبعة: ${edition || "غير محددة"}\nالدرس: ${lessonTitle}\n\nمقتطف المصدر:\n${excerpt}` },
-      ]);
+        { role: "system", content: QUIZ_SYSTEM_PROMPT },
+        { role: "user", content: `المادة: ${subject}\nالصف: ${grade || "غير محدد"}\nالطبعة: ${edition || "غير محددة"}\nالدرس: ${lessonTitle}\n\nنص الدرس من الكتاب:\n${excerpt}` },
+      ], 90_000);
       if (content === null) {
         res.status(502).json({ error: "لم يتمكن المساعد من إنشاء الاختبار الآن. جرّب مرة أخرى لاحقًا." });
         return;
