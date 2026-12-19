@@ -16,6 +16,31 @@ const videoCache = new Map<string, { expiresAt: number; payload: object }>();
 // should move this to authenticated, shared storage; restarts/replicas reset this counter.
 const aiRequests = new Map<string, number[]>();
 
+type ChatMessage = { role: "system" | "user"; content: string };
+
+// Generic OpenAI-compatible chat-completions client. Works with Gemini, OpenAI, Groq, OpenRouter, etc.
+// Configure with AI_API_URL (base URL, e.g. https://generativelanguage.googleapis.com/v1beta/openai),
+// AI_API_KEY and AI_MODEL.
+function getAiConfig() {
+  const apiUrl = process.env.AI_API_URL;
+  const apiKey = process.env.AI_API_KEY;
+  const model = process.env.AI_MODEL;
+  if (!apiUrl || !apiKey || !model) return null;
+  return { apiUrl: apiUrl.replace(/\/$/, ""), apiKey, model };
+}
+
+async function chatCompletion(config: NonNullable<ReturnType<typeof getAiConfig>>, messages: ChatMessage[]): Promise<string | null> {
+  const upstream = await fetch(`${config.apiUrl}/chat/completions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: config.model, messages }),
+    signal: AbortSignal.timeout(25_000),
+  });
+  const data = (await upstream.json()) as { choices?: Array<{ message?: { content?: string } }>; error?: unknown };
+  if (!upstream.ok || data.error) return null;
+  return data.choices?.[0]?.message?.content ?? "";
+}
+
 function clientKey(req: Request) {
   return req.ip || req.socket.remoteAddress || "unknown";
 }
@@ -142,9 +167,8 @@ export function registerStudyRoutes(app: Express) {
     }
     const { lessonTitle, subject, grade, edition, excerpt } = validated.value;
 
-    const apiUrl = process.env.MANUS_API_URL;
-    const apiKey = process.env.MANUS_API_KEY;
-    if (!apiUrl || !apiKey) {
+    const ai = getAiConfig();
+    if (!ai) {
       res.status(503).json({ error: "خدمة الذكاء الاصطناعي غير متاحة في بيئة التشغيل الحالية." });
       return;
     }
@@ -152,23 +176,15 @@ export function registerStudyRoutes(app: Express) {
     if (aiRequests.size > 1000 && !aiRequests.has(key)) aiRequests.delete(aiRequests.keys().next().value as string);
     aiRequests.set(key, [...recent, now]);
     try {
-      const upstream = await fetch(`${apiUrl.replace(/\/$/, "")}/v1/chat/completions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messages: [
+      const content = await chatCompletion(ai, [
             { role: "system", content: "أنت معلم عربي لطيف ودقيق. اشرح بلغة مبسطة ومناسبة للصف بالاعتماد حصريًا على مقتطف الدرس المرسل. لا تضف حقائق أو أمثلة تخصصية غير موجودة فيه؛ إذا كان النص غير كافٍ فقل ذلك صراحة. نظّم الإجابة إلى فكرة الدرس، شرح واضح، وخلاصة. لا تدّع الاطلاع على صفحات أخرى." },
             { role: "user", content: `المادة: ${subject}\nالصف: ${grade || "غير محدد"}\nالطبعة: ${edition || "غير محددة"}\nالدرس: ${lessonTitle}\n\nمقتطف الدرس المصدر:\n${excerpt}` },
-          ],
-        }),
-        signal: AbortSignal.timeout(25_000),
-      });
-      const data = (await upstream.json()) as { choices?: Array<{ message?: { content?: string } }>; error?: { message?: string } };
-      if (!upstream.ok || data.error) {
+      ]);
+      if (content === null) {
         res.status(502).json({ error: "لم يتمكن المساعد من إنشاء الشرح الآن. احتفظنا ببيانات الدرس؛ جرّب مرة أخرى لاحقًا." });
         return;
       }
-      const explanation = data.choices?.[0]?.message?.content?.trim();
+      const explanation = content.trim();
       if (!explanation) {
         res.status(502).json({ error: "وصل رد فارغ من خدمة الشرح. يمكنك إعادة المحاولة." });
         return;
@@ -192,9 +208,8 @@ export function registerStudyRoutes(app: Express) {
       res.status(429).json({ error: "وصلت إلى حد طلبات الذكاء الاصطناعي في الوقت الحالي. حاول مجددًا بعد قليل." });
       return;
     }
-    const apiUrl = process.env.MANUS_API_URL;
-    const apiKey = process.env.MANUS_API_KEY;
-    if (!apiUrl || !apiKey) {
+    const ai = getAiConfig();
+    if (!ai) {
       res.status(503).json({ error: "خدمة الذكاء الاصطناعي غير متاحة في بيئة التشغيل الحالية." });
       return;
     }
@@ -202,21 +217,15 @@ export function registerStudyRoutes(app: Express) {
     aiRequests.set(key, [...recent, now]);
     const { lessonTitle, subject, grade, edition, excerpt } = validated.value;
     try {
-      const upstream = await fetch(`${apiUrl.replace(/\/$/, "")}/v1/chat/completions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: [
+      const content = await chatCompletion(ai, [
           { role: "system", content: "أنشئ اختبارًا عربيًا من 3 إلى 5 أسئلة اختيار من متعدد، مستندًا حصريًا إلى مقتطف الدرس. لا تسأل عن معلومة غير واردة فيه. أعد JSON فقط بالشكل {\"questions\":[{\"prompt\":\"...\",\"options\":[\"...\",\"...\",\"...\"],\"correctIndex\":0,\"explanation\":\"...\"}]} واجعل الإجابة الصحيحة واحدة ومبررة من النص." },
           { role: "user", content: `المادة: ${subject}\nالصف: ${grade || "غير محدد"}\nالطبعة: ${edition || "غير محددة"}\nالدرس: ${lessonTitle}\n\nمقتطف المصدر:\n${excerpt}` },
-        ] }),
-        signal: AbortSignal.timeout(25_000),
-      });
-      const data = (await upstream.json()) as { choices?: Array<{ message?: { content?: string } }>; error?: { message?: string } };
-      if (!upstream.ok || data.error) {
+      ]);
+      if (content === null) {
         res.status(502).json({ error: "لم يتمكن المساعد من إنشاء الاختبار الآن. جرّب مرة أخرى لاحقًا." });
         return;
       }
-      const questions = parseGeneratedQuiz(data.choices?.[0]?.message?.content ?? "");
+      const questions = parseGeneratedQuiz(content);
       if (!questions) {
         res.status(502).json({ error: "وصل رد اختبار غير صالح. لم نعرض أسئلة غير متحققة؛ حاول مرة أخرى." });
         return;
