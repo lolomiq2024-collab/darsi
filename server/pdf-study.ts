@@ -70,7 +70,9 @@ export function buildPdfTextLines(items: PdfTextItem[]): string[] {
     let previous: PdfTextItem | null = null;
     let pendingSpace = false;
     for (const item of ordered) {
-      const text = item.text.normalize("NFKC");
+      // Drop symbol-font bullets (replacement/private-use characters) and all diacritics: they render badly
+      // and are not needed for explanations or quizzes.
+      const text = item.text.normalize("NFKC").replace(/[\uFFFD\uE000-\uF8FF\u0640\u064B-\u065F\u0670\u06D6-\u06ED]/gu, "");
       if (!text.trim()) {
         pendingSpace = true;
         continue;

@@ -52,6 +52,10 @@ describe("segmentPdfLessons", () => {
     expect(lines).toEqual(["درس ما"]);
   });
 
+  it("removes diacritics and replacement characters inside items", () => {
+    expect(buildPdfTextLines([{ x: 100, y: 500, width: 60, height: 12, text: "قَائِمَةُ \uFFFD", direction: "rtl" }])).toEqual(["قائمة"]);
+  });
+
   it("keeps separate lines apart and tolerates small baseline differences", () => {
     const word = (x: number, y: number, text: string) => ({ x, y, width: 30, height: 12, text, direction: "rtl" as const });
     expect(buildPdfTextLines([word(300, 700, "الأول"), word(250, 701, "سطر"), word(300, 680, "الثاني")])).toEqual(["الأول سطر", "الثاني"]);
