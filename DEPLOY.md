@@ -18,3 +18,9 @@
    eas build -p android --profile apk
    ```
 3. عند الانتهاء يعطيك EAS رابط تحميل APK لتوزيعه.
+
+## بناء APK عبر GitHub Actions (من الهاتف، بدون حساب Expo)
+1. في المستودع: Actions ← Build Android APK ← Run workflow ← Run workflow.
+2. انتظر 15–30 دقيقة حتى يظهر علامة ✓ خضراء.
+3. افتح Releases في صفحة المستودع الرئيسية، ونزّل `darsi.apk` من أحدث إصدار.
+ملاحظة: الـAPK مُوقَّع بمفتاح تجريبي (مناسب للتوزيع المباشر، وغير مناسب لمتجر Play).
